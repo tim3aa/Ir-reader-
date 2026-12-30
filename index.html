@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Leitor de IR — Lumen</title>
+<style>
+:root{--bg:#0d1117;--panel:#161b22;--line:#30363d;--txt:#e6edf3;--mut:#8b949e;--a:#58a6ff;--b:#f0883e;--ok:#3fb950;--warn:#d29922}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--txt);font:14px/1.45 system-ui,Segoe UI,Roboto,sans-serif}
+header{padding:14px 18px;border-bottom:1px solid var(--line);display:flex;gap:14px;align-items:baseline;flex-wrap:wrap}
+h1{font-size:19px;margin:0}header span{color:var(--mut)}
+main{padding:14px 18px;max-width:1280px;margin:auto}
+#drop{border:2px dashed var(--line);border-radius:12px;padding:26px;text-align:center;color:var(--mut);cursor:pointer;background:var(--panel)}
+#drop.over{border-color:var(--a);color:var(--txt)}
+.bar{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0;align-items:center}
+button,label.btn{background:#21262d;color:var(--txt);border:1px solid var(--line);border-radius:8px;padding:7px 12px;cursor:pointer;font:inherit}
+button:hover{border-color:var(--a)}button:disabled{opacity:.45;cursor:default}
+label.chk{color:var(--mut);display:flex;gap:6px;align-items:center}
+.grid{display:grid;grid-template-columns:1fr;gap:14px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px}
+.card h2{font-size:14px;margin:0 0 8px;color:var(--mut);font-weight:600}
+canvas{width:100%;height:260px;display:block;background:#0a0e14;border-radius:8px;touch-action:none}
+#spec{height:280px}
+table{border-collapse:collapse;width:100%;font-size:13px}
+th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}
+th{color:var(--mut);font-weight:600;width:230px}
+.a{color:var(--a)}.b{color:var(--b)}.warn{color:var(--warn)}.ok{color:var(--ok)}
+small{color:var(--mut)}#msg{min-height:20px;color:var(--warn)}
+footer{padding:10px 18px;color:var(--mut);font-size:12px}
+</style>
+</head>
+<body>
+<header><h1>Leitor de IR</h1><span>impulse response WAV · rápido · 100% local, nenhum upload</span></header>
+<main>
+<div id="drop" tabindex="0">Arraste 1 ou 2 arquivos <b>.wav</b> aqui (o 2º vira comparação B)<br><small>ou clique para abrir · PCM 16/24/32 · float 32/64 · mono/estéreo</small></div>
+<input id="file" type="file" accept=".wav,audio/wav,audio/x-wav" multiple hidden>
+<div class="bar">
+<button id="open">Abrir WAV…</button>
+<button id="clear">Limpar</button>
+<label class="chk"><input type="checkbox" id="norm"> normalizar pico (comparação)</label>
+<label class="chk"><input type="checkbox" id="smooth" checked> espectro suavizado 1/12 oitava</label>
+<button id="expTxt" disabled>Exportar TXT</button>
+<button id="expCsv" disabled>Exportar CSV</button>
+<button id="expPng" disabled>Exportar PNG</button>
+<span id="msg"></span>
+</div>
+<div class="grid">
+<section class="card"><h2>Forma de onda <small>(roda do mouse = zoom · arrastar = deslocar · duplo clique = reset)</small></h2><canvas id="wave"></canvas></section>
+<section class="card"><h2>Resposta em frequência <small>(magnitude, dB rel. ao máximo, eixo log)</small></h2><canvas id="spec"></canvas></section>
+<section class="card"><h2>Dados</h2><div id="stats"><small>Nenhum arquivo carregado.</small></div></section>
+</div>
+</main>
+<footer>Leitor de IR livre (MIT). Processamento só no seu navegador/computador; o arquivo nunca sai da máquina.</footer>
+<script>
+'use strict';
+/* ===== núcleo testável ===== */
+function parseWav(buf){
+  const v=new DataView(buf), u8=new Uint8Array(buf);
+  const tag=o=>String.fromCharCode(u8[o],u8[o+1],u8[o+2],u8[o+3]);
+  if(buf.byteLength<44||tag(0)!=='RIFF'||tag(8)!=='WAVE')throw new Error('Não é um WAV RIFF válido.');
+  let fmt=null,data=null;
+  for(let o=12;o+8<=buf.byteLength;){
+    const id=tag(o),sz=v.getUint32(o+4,true),start=o+8;
+    if(id==='fmt '){
+      fmt={format:v.getUint16(start,true),channels:v.getUint16(start+2,true),
+        sampleRate:v.getUint32(start+4,true),bits:v.getUint16(start+14,true)};
+      if(fmt.format===65534&&sz>=40)fmt.format=v.getUint16(start+24,true); // WAVE_FORMAT_EXTENSIBLE subformat
+    }else if(id==='data'){data={start,size:Math.min(sz,buf.byteLength-start)};}
+    o=start+sz+(sz&1);
+  }
+  if(!fmt||!data)throw new Error('WAV sem chunk fmt/data.');
+  const bytes=fmt.bits/8, frames=Math.floor(data.size/(bytes*fmt.channels));
+  const ch=[];for(let c=0;c<fmt.channels;c++)ch.push(new Float64Array(frames));
+  for(let i=0;i<frames;i++)for(let c=0;c<fmt.channels;c++){
+    const o=data.start+(i*fmt.channels+c)*bytes;let x;
+    if(fmt.format===3){x=fmt.bits===64?v.getFloat64(o,true):v.getFloat32(o,true);}
+    else if(fmt.bits===8){x=(u8[o]-128)/128;}
+    else if(fmt.bits===16){x=v.getInt16(o,true)/32768;}
+    else if(fmt.bits===24){let n=u8[o]|(u8[o+1]<<8)|(u8[o+2]<<16);if(n&0x800000)n-=0x1000000;x=n/8388608;}
+    else if(fmt.bits===32){x=v.getInt32(o,true)/2147483648;}
+    else throw new Error('Bit depth não suportado: '+fmt.bits);
+    ch[c][i]=x;
+  }
+  return {...fmt,frames,channelsData:ch};
+}
+function db(x){return x>0?20*Math.log10(x):-Infinity;}
+function computeStats(ir){
+  const per=ir.channelsData.map(x=>{
+    let peak=0,peakPos=0,sum=0,sq=0;
+    for(let i=0;i<x.length;i++){const a=Math.abs(x[i]);if(a>peak){peak=a;peakPos=i;}sum+=x[i];sq+=x[i]*x[i];}
+    const rms=Math.sqrt(sq/Math.max(1,x.length)),dc=sum/Math.max(1,x.length);
+    const thr=Math.max(peak*Math.pow(10,-60/20),1e-7);
+    let first=-1,last=-1;
+    for(let i=0;i<x.length;i++)if(Math.abs(x[i])>thr){first=i;break;}
+    for(let i=x.length-1;i>=0;i--)if(Math.abs(x[i])>thr){last=i;break;}
+    const tailN=Math.max(1,Math.floor(x.length*0.05));let tsq=0;
+    for(let i=x.length-tailN;i<x.length;i++)tsq+=x[i]*x[i];
+    const tailRms=Math.sqrt(tsq/tailN);
+    const lastAbs=x.length?Math.abs(x[x.length-1]):0;
+    // fade: energia do último quarto bem menor que a do 2º quarto, sem corte abrupto
+    const q=Math.floor(x.length/4)||1;let e2=0,e4=0;
+    for(let i=q;i<2*q;i++)e2+=x[i]*x[i];
+    for(let i=3*q;i<x.length;i++)e4+=x[i]*x[i];
+    return{peak,peakDb:db(peak),peakPos,peakMs:peakPos/ir.sampleRate*1000,
+      rms,rmsDb:db(rms),dc,first,last,
+      headSilence:first<0?x.length:first,
+      tailSilence:last<0?x.length:x.length-1-last,
+      tailRmsDbRel:db(tailRms/Math.max(peak,1e-12)),
+      lastDbRel:db(lastAbs/Math.max(peak,1e-12)),
+      truncated:peak>0&&(lastAbs/peak>Math.pow(10,-40/20)||tailRms/peak>Math.pow(10,-35/20)),
+      fadeLikely:e2>0&&e4/e2<0.05&&!(lastAbs/peak>Math.pow(10,-40/20))};
+  });
+  return{per,durationMs:ir.frames/ir.sampleRate*1000};
+}
+function fftMag(x,minSize){
+  let n=1;while(n<x.length||n<(minSize||8192))n*=2;
+  const re=new Float64Array(n),im=new Float64Array(n);re.set(x);
+  for(let i=1,j=0;i<n;i++){let bit=n>>1;for(;j&bit;bit>>=1)j^=bit;j^=bit;
+    if(i<j){[re[i],re[j]]=[re[j],re[i]];[im[i],im[j]]=[im[j],im[i]];}}
+  for(let len=2;len<=n;len*=2){const ang=-2*Math.PI/len,wr=Math.cos(ang),wi=Math.sin(ang);
+    for(let i=0;i<n;i+=len){let cwr=1,cwi=0;
+      for(let k=0;k<len/2;k++){const ur=re[i+k],ui=im[i+k];
+        const vr=re[i+k+len/2]*cwr-im[i+k+len/2]*cwi,vi=re[i+k+len/2]*cwi+im[i+k+len/2]*cwr;
+        re[i+k]=ur+vr;im[i+k]=ui+vi;re[i+k+len/2]=ur-vr;im[i+k+len/2]=ui-vi;
+        const t=cwr*wr-cwi*wi;cwi=cwr*wi+cwi*wr;cwr=t;}}}
+  const mag=new Float64Array(n/2+1);
+  for(let i=0;i<mag.length;i++)mag[i]=Math.hypot(re[i],im[i]);
+  return{mag,fftSize:n};
+}
+if(typeof module!=='undefined')module.exports={parseWav,computeStats,fftMag,db};
+/* ===== interface ===== */
+if(typeof document!=='undefined'){
+const $=id=>document.getElementById(id);
+let items=[]; // {name,ir,stats,spec:{mag,fftSize}}
+let view={start:0,end:1};
+const COLORS=['#58a6ff','#f0883e'];
+const fmtN=(x,d=2)=>Number.isFinite(x)?x.toFixed(d):'−∞';
+async function loadFiles(files){
+  $('msg').textContent='';
+  for(const f of [...files].slice(0,2)){
+    try{
+      const ir=parseWav(await f.arrayBuffer());
+      const mix=new Float64Array(ir.frames);
+      ir.channelsData.forEach(c=>{for(let i=0;i<ir.frames;i++)mix[i]+=c[i]/ir.channels;});
+      items.push({name:f.name,ir,stats:computeStats(ir),spec:fftMag(mix,16384)});
+      if(items.length>2)items.shift();
+    }catch(e){$('msg').textContent=f.name+': '+e.message;}
+  }
+  view={start:0,end:1};render();
+}
+function setupCanvas(cv){
+  const dpr=window.devicePixelRatio||1,r=cv.getBoundingClientRect();
+  cv.width=Math.max(300,r.width*dpr);cv.height=cv.clientHeight*dpr;
+  const ctx=cv.getContext('2d');ctx.setTransform(dpr,0,0,dpr,0,0);
+  return{ctx,w:r.width,h:cv.clientHeight};
+}
+function drawWave(){
+  const{ctx,w,h}=setupCanvas($('wave'));ctx.clearRect(0,0,w,h);
+  ctx.strokeStyle='#30363d';ctx.beginPath();ctx.moveTo(0,h/2);ctx.lineTo(w,h/2);ctx.stroke();
+  if(!items.length)return;
+  const maxFrames=Math.max(...items.map(i=>i.ir.frames));
+  const s0=view.start*maxFrames,s1=view.end*maxFrames;
+  items.forEach((it,idx)=>{
+    const scale=$('norm').checked?1/Math.max(it.stats.per[0].peak,1e-12):1;
+    it.ir.channelsData.forEach((x,c)=>{
+      ctx.strokeStyle=COLORS[idx];ctx.globalAlpha=c?0.45:0.95;ctx.beginPath();
+      for(let px=0;px<w;px++){
+        const a=Math.floor(s0+(s1-s0)*px/w),b=Math.max(a+1,Math.floor(s0+(s1-s0)*(px+1)/w));
+        let mn=Infinity,mx=-Infinity;
+        for(let i=a;i<b&&i<x.length;i++){if(x[i]<mn)mn=x[i];if(x[i]>mx)mx=x[i];}
+        if(!Number.isFinite(mn))continue;
+        const y1=h/2-mx*scale*(h/2-6),y2=h/2-mn*scale*(h/2-6);
+        ctx.moveTo(px,y1);ctx.lineTo(px,Math.max(y2,y1+1));
+      }
+      ctx.stroke();ctx.globalAlpha=1;
+    });
+    // marcador do pico
+    const p=it.stats.per[0].peakPos;
+    if(p>=s0&&p<=s1){const px=(p-s0)/(s1-s0)*w;
+      ctx.strokeStyle=COLORS[idx];ctx.setLineDash([4,4]);
+      ctx.beginPath();ctx.moveTo(px,0);ctx.lineTo(px,h);ctx.stroke();ctx.setLineDash([]);}
+  });
+  ctx.fillStyle='#8b949e';ctx.font='11px system-ui';
+  ctx.fillText((s0/items[0].ir.sampleRate*1000).toFixed(2)+' ms',6,h-6);
+  const t=(s1/items[0].ir.sampleRate*1000).toFixed(2)+' ms';
+  ctx.fillText(t,w-ctx.measureText(t).width-6,h-6);
+}
+function drawSpec(){
+  const{ctx,w,h}=setupCanvas($('spec'));ctx.clearRect(0,0,w,h);
+  const fMin=20,top=6,bottom=-90,padL=44,padB=22;
+  const X=f=>padL+(Math.log10(f/fMin)/Math.log10(24000/fMin))*(w-padL-8);
+  const Y=d=>8+(top-d)/(top-bottom)*(h-padB-8);
+  ctx.font='11px system-ui';
+  [0,-12,-24,-36,-48,-60,-72].forEach(d=>{ctx.strokeStyle='#21262d';
+    ctx.beginPath();ctx.moveTo(padL,Y(d));ctx.lineTo(w-8,Y(d));ctx.stroke();
+    ctx.fillStyle='#8b949e';ctx.fillText(d+' dB',4,Y(d)+4);});
+  [20,50,100,200,500,1000,2000,5000,10000,20000].forEach(f=>{
+    ctx.strokeStyle='#21262d';ctx.beginPath();ctx.moveTo(X(f),8);ctx.lineTo(X(f),h-padB);ctx.stroke();
+    ctx.fillStyle='#8b949e';ctx.fillText(f>=1000?(f/1000)+'k':''+f,X(f)-8,h-6);});
+  items.forEach((it,idx)=>{
+    const{mag,fftSize}=it.spec,sr=it.ir.sampleRate;
+    let max=0;for(const m of mag)if(m>max)max=m;
+    ctx.strokeStyle=COLORS[idx];ctx.lineWidth=1.6;ctx.beginPath();let started=false;
+    for(let px=padL;px<w-8;px++){
+      const f=fMin*Math.pow(24000/fMin,(px-padL)/(w-padL-8));
+      if(f>sr/2)break;
+      let val;
+      if($('smooth').checked){
+        const lo=f*Math.pow(2,-1/24),hi=f*Math.pow(2,1/24);
+        const i0=Math.max(1,Math.floor(lo/sr*fftSize)),i1=Math.max(i0,Math.ceil(hi/sr*fftSize));
+        let s=0,n=0;for(let i=i0;i<=i1&&i<mag.length;i++){s+=mag[i]*mag[i];n++;}
+        val=Math.sqrt(s/Math.max(1,n));
+      }else val=mag[Math.round(f/sr*fftSize)]||0;
+      const d=Math.max(bottom,db(val/Math.max(max,1e-12)));
+      if(!started){ctx.moveTo(px,Y(d));started=true;}else ctx.lineTo(px,Y(d));
+    }
+    ctx.stroke();ctx.lineWidth=1;
+  });
+}
+function statsRows(){
+  if(!items.length)return[];
+  const rows=[];
+  const add=(label,fn)=>rows.push([label,...items.map(fn)]);
+  add('Arquivo',i=>i.name);
+  add('Sample rate',i=>i.ir.sampleRate+' Hz');
+  add('Formato',i=>(i.ir.format===3?'float':'PCM')+' '+i.ir.bits+'-bit');
+  add('Canais',i=>''+i.ir.channels);
+  add('Amostras (frames)',i=>''+i.ir.frames);
+  add('Duração',i=>fmtN(i.stats.durationMs,3)+' ms');
+  i0per('Pico',p=>fmtN(p.peakDb)+' dBFS');
+  i0per('Posição do pico',p=>p.peakPos+' amostras · '+fmtN(p.peakMs,3)+' ms');
+  i0per('RMS',p=>fmtN(p.rmsDb)+' dBFS');
+  i0per('DC offset',p=>p.dc.toExponential(2));
+  i0per('Silêncio inicial (−60 dB)',(p,i)=>p.headSilence+' amostras · '+fmtN(p.headSilence/i.ir.sampleRate*1000,3)+' ms');
+  i0per('Silêncio final (−60 dB)',(p,i)=>p.tailSilence+' amostras · '+fmtN(p.tailSilence/i.ir.sampleRate*1000,3)+' ms');
+  i0per('Última amostra (rel. pico)',p=>fmtN(p.lastDbRel,1)+' dB');
+  i0per('RMS da cauda 5% (rel. pico)',p=>fmtN(p.tailRmsDbRel,1)+' dB');
+  i0per('Truncamento provável',p=>p.truncated?'⚠ sim — cauda cortada':'não');
+  i0per('Fade-out provável',p=>p.fadeLikely?'sim':'não detectado');
+  function i0per(label,fn){rows.push([label,...items.map(i=>i.stats.per.map(p=>fn(p,i)).join(' | '))]);}
+  return rows;
+}
+function render(){
+  drawWave();drawSpec();
+  const rows=statsRows();
+  $('stats').innerHTML=rows.length?
+    '<table>'+rows.map(r=>'<tr><th>'+r[0]+'</th>'+r.slice(1).map((c,i)=>
+      '<td class="'+(i?'b':'a')+'">'+String(c).replace(/</g,'&lt;')+'</td>').join('')+'</tr>').join('')+'</table>'
+    :'<small>Nenhum arquivo carregado.</small>';
+  ['expTxt','expCsv','expPng'].forEach(id=>$(id).disabled=!items.length);
+}
+function download(name,blob){const a=document.createElement('a');
+  a.href=URL.createObjectURL(blob);a.download=name;a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href),4000);}
+$('expTxt').onclick=()=>download('relatorio-ir.txt',new Blob(
+  [statsRows().map(r=>r.join('\t')).join('\n')],{type:'text/plain'}));
+$('expCsv').onclick=()=>{
+  const esc=s=>'"'+String(s).replace(/"/g,'""')+'"';
+  download('relatorio-ir.csv',new Blob(['\ufeff'+statsRows().map(r=>r.map(esc).join(';')).join('\n')],
+    {type:'text/csv'}));};
+$('expPng').onclick=()=>{
+  const c=document.createElement('canvas');c.width=1280;c.height=900;
+  const x=c.getContext('2d');x.fillStyle='#0d1117';x.fillRect(0,0,c.width,c.height);
+  x.fillStyle='#e6edf3';x.font='bold 20px system-ui';
+  x.fillText(items.map(i=>i.name).join('  ×  '),20,34);
+  x.drawImage($('wave'),20,50,1240,380);x.drawImage($('spec'),20,460,1240,400);
+  c.toBlob(b=>download('ir.png',b));};
+$('open').onclick=()=>$('file').click();
+$('drop').onclick=()=>$('file').click();
+$('file').onchange=e=>loadFiles(e.target.files);
+$('clear').onclick=()=>{items=[];view={start:0,end:1};render();};
+$('norm').onchange=render;$('smooth').onchange=render;
+['dragenter','dragover'].forEach(ev=>document.addEventListener(ev,e=>{
+  e.preventDefault();$('drop').classList.add('over');}));
+['dragleave','drop'].forEach(ev=>document.addEventListener(ev,e=>{
+  e.preventDefault();$('drop').classList.remove('over');}));
+document.addEventListener('drop',e=>loadFiles(e.dataTransfer.files));
+const wave=$('wave');let drag=null;
+wave.addEventListener('wheel',e=>{e.preventDefault();if(!items.length)return;
+  const r=wave.getBoundingClientRect(),f=(e.clientX-r.left)/r.width;
+  const span=view.end-view.start,nspan=Math.min(1,Math.max(0.0005,span*(e.deltaY>0?1.25:0.8)));
+  const center=view.start+span*f;
+  view.start=Math.max(0,Math.min(1-nspan,center-nspan*f));view.end=view.start+nspan;drawWave();
+},{passive:false});
+wave.addEventListener('pointerdown',e=>{drag={x:e.clientX,start:view.start,end:view.end};
+  wave.setPointerCapture(e.pointerId);});
+wave.addEventListener('pointermove',e=>{if(!drag)return;
+  const span=drag.end-drag.start,dx=(e.clientX-drag.x)/wave.clientWidth*span;
+  view.start=Math.max(0,Math.min(1-span,drag.start-dx));view.end=view.start+span;drawWave();});
+wave.addEventListener('pointerup',()=>drag=null);
+wave.addEventListener('dblclick',()=>{view={start:0,end:1};drawWave();});
+window.addEventListener('resize',render);
+render();
+}
+</script>
+</body>
+</html>
